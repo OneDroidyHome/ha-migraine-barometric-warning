@@ -1,0 +1,241 @@
+# Home Assistant Package: Weather-Based Migraine Early-Warning System
+# Source & write-up: https://localsmarthomeguide.com/articles/home-assistant-migraine-early-warning-system/
+#
+# SETUP: Replace the source sensor entity IDs and notify service below with your own.
+# Default units expected by the thresholds:
+#   - Pressure: inHg (e.g. 29.92)
+#   - Temperature: °F
+#   - Humidity: %
+#   - Wind gust: mph
+#   - PM2.5: µg/m³
+#
+# Optional sensors (wind, UV, PM2.5, lightning) safely evaluate to 0 if unavailable.
+
+input_text:
+  migraine_pressure_buffer:
+    name: Migraine Pressure Buffer (12x15m)
+    max: 255
+  migraine_temp_buffer:
+    name: Migraine Temperature Buffer (12x15m)
+    max: 255
+  migraine_humidity_buffer:
+    name: Migraine Humidity Buffer (12x15m)
+    max: 255
+  migraine_risk_level:
+    name: Migraine Risk Level
+    max: 32
+    initial: Low
+  migraine_risk_factors:
+    name: Migraine Risk Factors
+    max: 255
+    initial: None
+
+input_number:
+  migraine_pressure_change_3h:
+    name: Migraine Pressure Change (3h)
+    min: -5
+    max: 5
+    step: 0.001
+    unit_of_measurement: inHg
+  migraine_temp_change_3h:
+    name: Migraine Temperature Change (3h)
+    min: -100
+    max: 100
+    step: 0.1
+    unit_of_measurement: "°F"
+  migraine_humidity_change_3h:
+    name: Migraine Humidity Change (3h)
+    min: -100
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+  migraine_risk_score:
+    name: Migraine Risk Score
+    min: 0
+    max: 10
+    step: 1
+
+automation:
+  # 1. Sample pressure, temperature, and humidity every 15 minutes into 12-slot rolling buffers (~3 hours)
+  - id: migraine_update_rolling_buffers
+    alias: "Migraine: update 3-hour rolling weather buffers"
+    mode: single
+    trigger:
+      - platform: time_pattern
+        minutes: "/15"
+    variables:
+      pressure_entity: sensor.tempest_sea_level_pressure
+      temp_entity: sensor.tempest_temperature
+      humidity_entity: sensor.tempest_humidity
+    action:
+      - if:
+          - condition: template
+            value_template: "{{ states(pressure_entity) | is_number }}"
+        then:
+          - variables:
+              cur: "{{ states(pressure_entity) | float | round(3) }}"
+              old: "{{ states('input_text.migraine_pressure_buffer').split(',') | reject('eq', '') | list }}"
+              buf: "{{ ([cur | string] + old)[:12] }}"
+          - service: input_text.set_value
+            target:
+              entity_id: input_text.migraine_pressure_buffer
+            data:
+              value: "{{ buf | join(',') }}"
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.migraine_pressure_change_3h
+            data:
+              value: "{{ ((buf[0] | float) - (buf[-1] | float)) | round(3) }}"
+
+      - if:
+          - condition: template
+            value_template: "{{ states(temp_entity) | is_number }}"
+        then:
+          - variables:
+              cur: "{{ states(temp_entity) | float | round(1) }}"
+              old: "{{ states('input_text.migraine_temp_buffer').split(',') | reject('eq', '') | list }}"
+              buf: "{{ ([cur | string] + old)[:12] }}"
+          - service: input_text.set_value
+            target:
+              entity_id: input_text.migraine_temp_buffer
+            data:
+              value: "{{ buf | join(',') }}"
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.migraine_temp_change_3h
+            data:
+              value: "{{ ((buf[0] | float) - (buf[-1] | float)) | round(1) }}"
+
+      - if:
+          - condition: template
+            value_template: "{{ states(humidity_entity) | is_number }}"
+        then:
+          - variables:
+              cur: "{{ states(humidity_entity) | float | round(1) }}"
+              old: "{{ states('input_text.migraine_humidity_buffer').split(',') | reject('eq', '') | list }}"
+              buf: "{{ ([cur | string] + old)[:12] }}"
+          - service: input_text.set_value
+            target:
+              entity_id: input_text.migraine_humidity_buffer
+            data:
+              value: "{{ buf | join(',') }}"
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.migraine_humidity_change_3h
+            data:
+              value: "{{ ((buf[0] | float) - (buf[-1] | float)) | round(1) }}"
+
+  # 2. Compute 0-10 risk score, risk label, and plain-English factor list every 5 minutes
+  - id: migraine_compute_risk_score
+    alias: "Migraine: compute weather risk score"
+    mode: single
+    trigger:
+      - platform: time_pattern
+        minutes: "/5"
+    variables:
+      wind_gust_entity: sensor.tempest_wind_gust
+      uv_entity: sensor.tempest_uv
+      pm25_entity: sensor.waqi_pm25
+      lightning_1h_entity: sensor.tempest_lightning_strike_count_last_1_hour
+      lightning_3h_entity: sensor.tempest_lightning_strike_count_last_3_hours
+      dp: "{{ states('input_number.migraine_pressure_change_3h') | float(0) }}"
+      dt: "{{ states('input_number.migraine_temp_change_3h') | float(0) | abs }}"
+      dh: "{{ states('input_number.migraine_humidity_change_3h') | float(0) | abs }}"
+      gust: "{{ states(wind_gust_entity) | float(0) }}"
+      uv: "{{ states(uv_entity) | float(0) }}"
+      pm25: "{{ states(pm25_entity) | float(0) }}"
+      l1h: "{{ states(lightning_1h_entity) | float(0) }}"
+      l3h: "{{ states(lightning_3h_entity) | float(0) }}"
+      score_calc: >-
+        {% set p_pts = 4 if dp < -0.10 else (3 if dp < -0.06 else (2 if dp < -0.04 else (1 if dp < -0.02 else (2 if dp > 0.08 else (1 if dp > 0.04 else 0))))) %}
+        {% set t_pts = 3 if dt > 14 else (2 if dt > 10 else (1 if dt > 6 else 0)) %}
+        {% set h_pts = 2 if dh > 20 else (1 if dh > 12 else 0) %}
+        {% set w_pts = 1 if gust > 20 else 0 %}
+        {% set u_pts = 1 if uv > 6 else 0 %}
+        {% set a_pts = 1 if pm25 > 25 else 0 %}
+        {% set l_pts = 1 if (l1h >= 30 or l3h >= 60) else 0 %}
+        {{ [10, p_pts + t_pts + h_pts + w_pts + u_pts + a_pts + l_pts] | min }}
+      level_calc: >-
+        {% set s = score_calc | int %}
+        {{ 'Critical' if s >= 8 else ('High' if s >= 6 else ('Moderate' if s >= 4 else 'Low')) }}
+      factors_calc: >-
+        {% set f = namespace(items=[]) %}
+        {% if dp < -0.08 %}{% set f.items = f.items + ['Pressure dropping fast (' ~ dp ~ ' inHg/3h)'] %}
+        {% elif dp < -0.04 %}{% set f.items = f.items + ['Pressure falling (' ~ dp ~ ' inHg/3h)'] %}
+        {% elif dp < -0.02 %}{% set f.items = f.items + ['Mild pressure dip (' ~ dp ~ ' inHg/3h)'] %}
+        {% elif dp > 0.04 %}{% set f.items = f.items + ['Pressure rising (' ~ dp ~ ' inHg/3h)'] %}{% endif %}
+        {% if dt > 10 %}{% set f.items = f.items + ['Large temperature swing (' ~ dt | round(1) ~ '°F/3h)'] %}
+        {% elif dt > 6 %}{% set f.items = f.items + ['Temperature shift (' ~ dt | round(1) ~ '°F/3h)'] %}{% endif %}
+        {% if dh > 12 %}{% set f.items = f.items + ['Humidity swing (' ~ dh | round(0) ~ '%/3h)'] %}{% endif %}
+        {% if gust > 20 %}{% set f.items = f.items + ['Wind gusts (' ~ gust | round(0) ~ ' mph)'] %}{% endif %}
+        {% if uv > 6 %}{% set f.items = f.items + ['UV high (' ~ uv | round(1) ~ ')'] %}{% endif %}
+        {% if pm25 > 25 %}{% set f.items = f.items + ['PM2.5 elevated (' ~ pm25 | round(0) ~ ')'] %}{% endif %}
+        {% if l1h >= 30 or l3h >= 60 %}{% set f.items = f.items + ['Nearby lightning'] %}{% endif %}
+        {{ f.items | join(', ') if f.items else 'No major weather triggers' }}
+    action:
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.migraine_risk_score
+        data:
+          value: "{{ score_calc | int }}"
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.migraine_risk_level
+        data:
+          value: "{{ level_calc }}"
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.migraine_risk_factors
+        data:
+          value: "{{ factors_calc[:255] }}"
+
+  # 3. Morning 7:00 AM summary
+  - id: migraine_morning_summary
+    alias: "Migraine: 7 AM forecast summary"
+    trigger:
+      - platform: time
+        at: "07:00:00"
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "Migraine weather: {{ states('input_text.migraine_risk_level') }} ({{ states('input_number.migraine_risk_score') | int }}/10)"
+          message: "{{ states('input_text.migraine_risk_factors') }}"
+
+  # 4. Moderate pressure drop warning (> 0.04 inHg fall in 3h)
+  - id: migraine_pressure_drop_warning
+    alias: "Migraine: moderate pressure drop warning"
+    trigger:
+      - platform: numeric_state
+        entity_id: input_number.migraine_pressure_change_3h
+        below: -0.04
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "Pressure drop warning"
+          message: "Barometer fell {{ states('input_number.migraine_pressure_change_3h') }} inHg in 3h. Consider preventive medication. ({{ states('input_text.migraine_risk_factors') }})"
+
+  # 5. Rapid pressure drop alert (> 0.08 inHg fall in 3h)
+  - id: migraine_rapid_pressure_drop
+    alias: "Migraine: rapid pressure drop alert"
+    trigger:
+      - platform: numeric_state
+        entity_id: input_number.migraine_pressure_change_3h
+        below: -0.08
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "Rapid pressure drop"
+          message: "Barometer fell {{ states('input_number.migraine_pressure_change_3h') }} inHg in 3h - risk {{ states('input_number.migraine_risk_score') | int }}/10."
+
+  # 6. Overall storm-front score climbs past 4
+  - id: migraine_storm_front_building
+    alias: "Migraine: storm front building (score > 4)"
+    trigger:
+      - platform: numeric_state
+        entity_id: input_number.migraine_risk_score
+        above: 4
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "Migraine risk: {{ states('input_text.migraine_risk_level') }} ({{ states('input_number.migraine_risk_score') | int }}/10)"
+          message: "{{ states('input_text.migraine_risk_factors') }}"
